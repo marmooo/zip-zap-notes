@@ -113,8 +113,6 @@ const ICON_PLAY =
 // Config
 // ---------------------------------------------------------------------------
 
-const isIOS = /iP(ad|hone|od)/.test(navigator.userAgent) ||
-  (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 // レーン数の範囲（2〜3 レーンは避けるだけのゲームとして成立しないので 4 以上）。
 // ブロックの横幅が変わるので、レーンを増やしても難易度（塞がる割合）は変わらない。
 const MIN_LANES = 4;
@@ -164,7 +162,7 @@ const DEFAULT_CONFIG = {
   maxPixelRatio: 1,
   // Midy の sample キャッシュ粒度。none → worklet → segment → chunk → audio。
   // 高いほど複雑な MIDI で効率が良いが、iOS の OfflineAudioContext 不具合で落ちやすくなる。
-  cacheMode: isIOS ? "none" : "chunk",
+  cacheMode: "chunk",
   noteType: "tile", // "tile" | "food" | "animal" | "object"（デフォルトは負荷の低いタイル）
   characterId: 1, // 1〜10 = characters/N.webp / "custom" = ユーザー画像
 };
