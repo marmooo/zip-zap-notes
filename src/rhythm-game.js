@@ -298,7 +298,11 @@ function measureNps(times, duration, windowSec = 4, percentile = 0.7) {
   const hopSec = 1;
   const counts = [];
   let left = 0, right = 0;
-  for (let t = 0; t + windowSec <= duration; t += hopSec) {
+  // duration は「最後の候補 - 最初の候補」のスパンなので、窓も最初の
+  // ノート時刻を起点に取る（0 起点だとイントロ分だけ窓がずれ、末尾が
+  // 測定から漏れる）。
+  const t0 = times[0];
+  for (let t = t0; t + windowSec <= t0 + duration; t += hopSec) {
     while (left < times.length && times[left] < t) left++;
     if (right < left) right = left;
     while (right < times.length && times[right] < t + windowSec) right++;
@@ -387,7 +391,7 @@ function assignLanes(
   let placedFrom = 0;
   let reach = 1 << (laneCount >> 1); // プレイヤーの開始レーンは中央
   let tCur = -1e9;
-  let globalLast = -1e9;
+  let nextGlobal = -1e9;
   const result = [];
 
   // tCur → to まで時間を進めたときの reach を返す（状態は変更しない）。
@@ -444,7 +448,7 @@ function assignLanes(
     const note = candidates[ci];
     const st = note.startTime;
 
-    if (globalInterval > 0 && st - globalLast < globalInterval) continue;
+    if (globalInterval > 0 && st < nextGlobal) continue;
 
     const end = Math.min(
       Math.max(note.endTime, st + BLOCK_MIN_DURATION),
@@ -508,7 +512,13 @@ function assignLanes(
       reach = reachBefore & ~laneMask(bestLeft, width);
       if (pathStart > tCur) tCur = pathStart;
     }
-    globalLast = st;
+    // 誤差拡散: 仮想スケジュールを globalInterval だけ進める（st + G に
+    // 固定しない）。グリッド上の等間隔ノート列でも、G とグリッド間隔の
+    // 比に応じた割合で間引けるため、中間密度が作れる。スケジュールが
+    // 現在時刻より遅れたままになる場合（長い空白の後）は st + G に
+    // リセットし、空白明けのバーストを防ぐ。
+    const next = nextGlobal + globalInterval;
+    nextGlobal = next < st ? st + globalInterval : next;
     for (let l = bestLeft; l < bestLeft + width; l++) {
       if (guaranteeEscape) busyUntil[l] = end + PATH_PAD;
       laneLastStart[l] = st;
@@ -539,12 +549,20 @@ function assignLanes(
 
 /**
  * candidates（クラスタ選別済みの候補ノート列）に対し、targetNps の帯に
- * 実測密度が収まるよう minInterval/globalInterval を二分探索で決定する。
+ * 実測密度が収まるよう minInterval/globalInterval を二分探索で決定し、
+ * 最終的な譜面を返す。
  * iv（同一レーン間隔の基準値）を単一の探索変数とし、globalInterval は
  * cfg.globalIntervalRatio で連動させる。iv が大きいほど間引きが強くなり
  * 密度は単調非増加になるため、二分探索が成立する。
+ * 密度は runPipeline（幅の再調整まで含めた最終結果）で測る。幅を細くする
+ * 再調整で置けるノートが増え、最終密度が割り当て直後の測定より上がる
+ * ことがあるため（帯内と測れた譜面が最終結果では帯超過になる）。
+ * 帯の中央を狙い、最も近い iv の結果を保持する。グリッド量子化された曲では
+ * 密度が iv に対して階段状に変化し、帯そのものを飛び越えることがあるため
+ * （同距離なら疎な側を優先し、帯超過を避ける）。
  * 原曲密度が下限 NPS に満たない場合や、塞ぐ面積の予算で頭打ちになる場合は
- * iv を下限側で打ち切り、無理にノートを水増ししない（削る方向にしか働かない設計）。
+ * 最も密度の高い結果が選ばれ、無理にノートを水増ししない
+ * （削る方向にしか働かない設計は維持）。
  */
 function computeAdaptiveInterval(
   candidates,
@@ -552,6 +570,7 @@ function computeAdaptiveInterval(
   cfg,
   laneScale,
   limits,
+  runPipeline,
 ) {
   const [targetMin, targetMax] = cfg.targetNps ?? [1.6, 2.4];
   const globalRatio = cfg.globalIntervalRatio ?? 1.0;
@@ -559,29 +578,34 @@ function computeAdaptiveInterval(
   const duration = candidates.length
     ? candidates[candidates.length - 1].startTime - candidates[0].startTime
     : 0;
-  if (duration <= 0) return { minInterval: 0, globalInterval: 0 };
+  if (duration <= 0) return runPipeline(0, 0);
 
+  const targetMid = (targetMin + targetMax) / 2;
   let lo = 0.01, hi = 2.0;
-  for (let iter = 0; iter < 18; iter++) {
+  let bestResult = null;
+  let bestNps = null;
+  for (let iter = 0; iter < 24; iter++) {
     const iv = (lo + hi) / 2;
-    const result = assignLanes(
-      candidates,
-      laneCount,
-      iv * laneScale,
-      iv * globalRatio,
-      limits,
-    );
+    const result = runPipeline(iv * laneScale, iv * globalRatio);
     const nps = measureNps(result.map((r) => r.startTime), duration);
-
-    if (nps > targetMax) {
+    if (
+      bestNps === null ||
+      Math.abs(nps - targetMid) < Math.abs(bestNps - targetMid) ||
+      (Math.abs(nps - targetMid) === Math.abs(bestNps - targetMid) &&
+        nps < bestNps)
+    ) {
+      bestResult = result;
+      bestNps = nps;
+    }
+    if (nps > targetMid) {
       lo = iv; // 密度が高すぎる → もっと間引く（iv を大きく）
-    } else if (nps < targetMin) {
+    } else if (nps < targetMid) {
       hi = iv; // 密度が低すぎる → 間引きを弱める（iv を小さく）
     } else {
-      return { minInterval: iv * laneScale, globalInterval: iv * globalRatio };
+      break;
     }
   }
-  return { minInterval: lo * laneScale, globalInterval: lo * globalRatio };
+  return bestResult;
 }
 
 /** sorted（昇順）のうち v より小さい要素の数 */
@@ -756,61 +780,68 @@ export function thinNotes(
   };
 
   // Step 2: lane assignment（2 段階）
-  //  1) 幅の倍率 1 で、密度の二分探索と割り当てを行い、実際に残るノートを決める。
+  //  1) 幅の倍率 1 で割り当てを行い、実際に残るノートを決める。
   //  2) 残ったノートの平均の面積が avgCoverage を超えていれば、その残ったノートで
   //     面積が収まる最大の倍率を二分探索し、幅を一律に細くして割り当てなおす。
   //  ノートの数（targetNps）を優先し、面積は幅を細くして合わせる。
-  setWidths(1);
-  let minInterval, globalInterval;
+  //  密度の探索は 2) まで含めた最終結果で測る（computeAdaptiveInterval 参照）。
+  const runPipeline = (minInterval, globalInterval) => {
+    setWidths(1);
+    const kept = [];
+    let result = assignLanes(
+      candidates,
+      laneCount,
+      minInterval,
+      globalInterval,
+      limits,
+      kept,
+    );
+
+    if (span > 0) {
+      const areaAt = (scale) => {
+        let sum = 0;
+        for (let i = 0; i < kept.length; i++) {
+          const c = candidates[kept[i]];
+          sum += widthAt(c, kept[i], scale) * blockDuration(c);
+        }
+        return sum / (laneCount * span);
+      };
+      if (areaAt(1) > limits.avgCoverage) {
+        let lo = 0;
+        let hi = 1;
+        for (let iter = 0; iter < 14; iter++) {
+          const mid = (lo + hi) / 2;
+          if (areaAt(mid) <= limits.avgCoverage) lo = mid;
+          else hi = mid;
+        }
+        setWidths(lo);
+        result = assignLanes(
+          candidates,
+          laneCount,
+          minInterval,
+          globalInterval,
+          limits,
+        );
+      }
+    }
+    return result;
+  };
+
+  let result;
   if (extraOpts.minInterval != null && extraOpts.globalInterval != null) {
-    minInterval = extraOpts.minInterval * laneScale;
-    globalInterval = extraOpts.globalInterval;
+    result = runPipeline(
+      extraOpts.minInterval * laneScale,
+      extraOpts.globalInterval,
+    );
   } else {
-    ({ minInterval, globalInterval } = computeAdaptiveInterval(
+    result = computeAdaptiveInterval(
       candidates,
       laneCount,
       cfg,
       laneScale,
       limits,
-    ));
-  }
-
-  const kept = [];
-  let result = assignLanes(
-    candidates,
-    laneCount,
-    minInterval,
-    globalInterval,
-    limits,
-    kept,
-  );
-
-  if (span > 0) {
-    const areaAt = (scale) => {
-      let sum = 0;
-      for (let i = 0; i < kept.length; i++) {
-        const c = candidates[kept[i]];
-        sum += widthAt(c, kept[i], scale) * blockDuration(c);
-      }
-      return sum / (laneCount * span);
-    };
-    if (areaAt(1) > limits.avgCoverage) {
-      let lo = 0;
-      let hi = 1;
-      for (let iter = 0; iter < 14; iter++) {
-        const mid = (lo + hi) / 2;
-        if (areaAt(mid) <= limits.avgCoverage) lo = mid;
-        else hi = mid;
-      }
-      setWidths(lo);
-      result = assignLanes(
-        candidates,
-        laneCount,
-        minInterval,
-        globalInterval,
-        limits,
-      );
-    }
+      runPipeline,
+    );
   }
 
   if (typeof cfg.onDensityMeasured === "function") {
